@@ -137,6 +137,19 @@ def _hms(secs: float) -> str:
 
 
 # ── web pages ────────────────────────────────────────────────────────────────
+# Text a person can't see on the page must not reach the brief: hidden text is the usual way a page smuggles
+# instructions to a model (indirect prompt injection). Inline styles and attributes only; stylesheets aren't applied.
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+_HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0(?![.\d])|opacity\s*:\s*0(?![.\d])"
+                           r"|(?:left|top)\s*:\s*-\d{3,}px", re.I)
+_HIDDEN_CLASS = re.compile(r"(?:^|\s)(?:sr-only|visually-hidden|screen-reader-text|hidden)(?:\s|$)", re.I)
+
+
+def _is_hidden(tag: str, a: dict) -> bool:
+    return (tag == "template" or "hidden" in a or (a.get("aria-hidden") or "").strip().lower() == "true"
+            or bool(_HIDDEN_STYLE.search(a.get("style") or "")) or bool(_HIDDEN_CLASS.search(a.get("class") or "")))
+
+
 class _Text(HTMLParser):
     SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "form", "button", "iframe"}
     BLOCK = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article", "blockquote", "pre"}
@@ -144,6 +157,8 @@ class _Text(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.skip = 0
+        self.hide_tag: str | None = None   # tag that opened a hidden subtree
+        self.hide_level = 0                # nesting of that same tag inside it
         self.parts: list[str] = []
         self.title = ""
         self.in_title = False
@@ -161,6 +176,11 @@ class _Text(HTMLParser):
                 self.meta[key] = a.get("content") or ""
         if tag in self.SKIP:
             self.skip += 1
+        if self.hide_tag:
+            if tag == self.hide_tag:
+                self.hide_level += 1
+        elif tag not in _VOID and _is_hidden(tag, a):
+            self.hide_tag, self.hide_level = tag, 1
         if tag in ("article", "main") or self.main_depth:
             self.main_depth += 1
         if tag in self.BLOCK:
@@ -171,6 +191,10 @@ class _Text(HTMLParser):
             self.in_title = False
         if tag in self.SKIP and self.skip:
             self.skip -= 1
+        if self.hide_tag and tag == self.hide_tag:
+            self.hide_level -= 1
+            if not self.hide_level:
+                self.hide_tag = None
         if self.main_depth:
             self.main_depth -= 1
 
@@ -178,7 +202,7 @@ class _Text(HTMLParser):
         if self.in_title:
             self.title += data
             return
-        if not self.skip:
+        if not self.skip and not self.hide_tag:
             self._emit(data)
 
     def _emit(self, s):
